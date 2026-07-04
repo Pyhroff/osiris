@@ -1,0 +1,24 @@
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+pdfplumber>=0.11.0   # read_pdf tool (resumes, JDs, papers)
+
+# Gmail + Calendar (OAuth)
+google-api-python-client>=2.100.0
+google-auth-oauthlib>=1.2.0
+
+# daemon toast notifications
+plyer>=2.1.0
+
+# web frontend
+fastapi>=0.110.0
+uvicorn>=0.29.0
+
+# PDF generation (write_pdf tool)
+fpdf2>=2.7.0
+
+# mobile dispatcher (discord_bot.py)
+discord.py>=2.3.0
+
+# dev
+pytest>=8.0.0
