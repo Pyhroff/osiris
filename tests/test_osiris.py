@@ -143,7 +143,7 @@ def test_scheduler_lifecycle(mem):
 
 def test_registry_complete_and_well_formed(reg):
     specs = reg.specs()
-    assert len(specs) == 58
+    assert len(specs) == 59
     assert all({"name", "description", "parameters"} <= set(s) for s in specs)
     assert "unknown tool" in reg.execute("nope", {})
 
@@ -284,6 +284,27 @@ def test_git_checkout_creates_and_switches_branch(reg, tmp_path):
     assert current2 == "main"
 
 
+@pytest.mark.skipif(subprocess.run(["git", "--version"], capture_output=True).returncode != 0,
+                    reason="git not installed")
+def test_git_checkout_create_true_switches_to_already_existing_branch(reg, tmp_path):
+    """create=True (the default) is documented as 'creating it first if it
+    doesn't exist' — calling it a second time on the same branch (e.g. to add
+    another commit before a PR) must switch, not error with 'already exists'."""
+    repo = tmp_path / "branchrepo2"
+    reg.execute("git_init", {"path": str(repo)})
+    (repo / "f.txt").write_text("v1", encoding="utf-8")
+    reg.execute("git_commit", {"repo": str(repo), "message": "init"})
+
+    reg.execute("git_checkout", {"repo": str(repo), "branch": "feature-x"})
+    reg.execute("git_checkout", {"repo": str(repo), "branch": "main", "create": False})
+
+    out = reg.execute("git_checkout", {"repo": str(repo), "branch": "feature-x"})  # create=True default
+    assert "error" not in out.lower() and "already exists" not in out.lower()
+    current = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"],
+                             capture_output=True, text=True).stdout.strip()
+    assert current == "feature-x"
+
+
 def test_scaffold_project_writes_whole_tree(reg, tmp_path):
     files = [{"path": "ARCHITECTURE.md", "content": "# design"},
              {"path": "src/app.py", "content": "print('hi')"},
@@ -408,6 +429,76 @@ def test_application_tracking_lifecycle(reg):
     apps = json.loads(reg.execute("list_applications", {"status": "interview"}))
     assert apps[0]["status"] == "interview"
     assert reg.execute("update_application_status", {"application_id": 99999, "status": "x"}) == "error: no such application"
+
+
+# -- backup / export --------------------------------------------------------
+
+def test_memory_export_all_shape(mem):
+    mem.remember("favorite editor: neovim")
+    mem.add_task("ship the thing", "2026-09-01T09:00:00")
+    dump = mem.export_all()
+    assert set(dump) == {"exported_at", "memories", "goals", "tasks", "applications"}
+    assert any(m["text"] == "favorite editor: neovim" for m in dump["memories"])
+    assert any(t["description"] == "ship the thing" for t in dump["tasks"])
+    # embeddings are deliberately excluded from the backup — regenerable, bulky
+    assert "embedding" not in dump["memories"][0]
+
+
+def test_export_memory_tool_writes_backup_file(reg, mem):
+    mem.remember("test fact for backup")
+    out = reg.execute("export_memory", {})
+    assert "backed up" in out and "1 memories" in out
+    backups = list((config.WORKSPACE / "backups").glob("osiris-backup-*.json"))
+    assert len(backups) == 1
+    saved = json.loads(backups[0].read_text(encoding="utf-8"))
+    assert any(m["text"] == "test fact for backup" for m in saved["memories"])
+
+
+# -- /status live checks (main.py) -------------------------------------------
+
+def test_check_github_reports_invalid_token(monkeypatch):
+    import main
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "bad-token")
+    class FakeResp:
+        status_code = 401
+        def json(self): return {}
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: FakeResp())
+    assert "not working" in main._check_github()
+
+
+def test_check_github_reports_valid_token(monkeypatch):
+    import main
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "good-token")
+    class FakeResp:
+        status_code = 200
+        def json(self): return {"login": "Pyhroff"}
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: FakeResp())
+    assert "authorized as Pyhroff" in main._check_github()
+
+
+def test_check_github_missing_token(monkeypatch):
+    import main
+    monkeypatch.setattr(config, "GITHUB_TOKEN", "")
+    assert "not set" in main._check_github()
+
+
+def test_check_gmail_not_yet_authorized(monkeypatch, tmp_path):
+    import main
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    (tmp_path / "credentials.json").write_text("{}")
+    assert "not yet authorized" in main._check_gmail()
+
+
+def test_check_gmail_missing_credentials(monkeypatch, tmp_path):
+    import main
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    assert "credentials.json missing" in main._check_gmail()
+
+
+def test_check_ollama_not_running(monkeypatch):
+    import main
+    monkeypatch.setattr(config, "OLLAMA_HOST", "http://localhost:1")  # nothing listens here
+    assert "not running" in main._check_ollama()
 
 
 def test_graceful_errors_without_credentials(reg):
@@ -821,3 +912,139 @@ def test_gemini_skips_empty_assistant_turn():
         {"role": "user", "content": "again"},
     ])
     assert len(contents) == 2 and all(c.parts for c in contents)
+
+
+# -- discord bot: image attachments ------------------------------------------
+
+def test_save_image_attachment_writes_file_with_safe_generated_name(tmp_path, monkeypatch):
+    import discord_bot
+    monkeypatch.setattr(discord_bot, "_IMAGE_INBOX", tmp_path / "inbox")
+    saved = discord_bot._save_image_attachment(b"fake-png-bytes", "image/png", 0)
+    assert saved is not None and saved.exists()
+    assert saved.read_bytes() == b"fake-png-bytes"
+    assert saved.suffix == ".png"
+    assert saved.parent == tmp_path / "inbox"
+
+
+def test_save_image_attachment_ignores_content_type_params(tmp_path, monkeypatch):
+    import discord_bot
+    monkeypatch.setattr(discord_bot, "_IMAGE_INBOX", tmp_path / "inbox")
+    # discord.py sometimes reports content_type as "image/jpeg; charset=..."
+    saved = discord_bot._save_image_attachment(b"x", "image/jpeg; charset=utf-8", 1)
+    assert saved is not None and saved.suffix == ".jpg"
+
+
+def test_save_image_attachment_rejects_unsupported_type(tmp_path, monkeypatch):
+    import discord_bot
+    monkeypatch.setattr(discord_bot, "_IMAGE_INBOX", tmp_path / "inbox")
+    assert discord_bot._save_image_attachment(b"data", "application/pdf", 0) is None
+    assert not (tmp_path / "inbox").exists()  # nothing written for a rejected type
+
+
+def test_save_image_attachment_never_uses_caller_supplied_filename(tmp_path, monkeypatch):
+    """The function signature has no filename parameter at all — verifies a
+    crafted Discord filename (e.g. '../../evil.png') has no path to reach the
+    save location, since it's never consulted in the first place."""
+    import inspect
+    import discord_bot
+    assert "filename" not in inspect.signature(discord_bot._save_image_attachment).parameters
+
+
+def test_build_content_with_images_appends_note_to_existing_text():
+    import discord_bot
+    from pathlib import Path
+    out = discord_bot._build_content_with_images("what's this bug", [Path("/inbox/a.png")])
+    assert out.startswith("what's this bug")
+    assert "analyze_image" in out and "a.png" in out
+
+
+def test_build_content_with_images_no_images_is_passthrough():
+    import discord_bot
+    assert discord_bot._build_content_with_images("hello", []) == "hello"
+
+
+def test_build_content_with_images_empty_text_with_image_still_actionable():
+    import discord_bot
+    from pathlib import Path
+    out = discord_bot._build_content_with_images("", [Path("/inbox/a.png")])
+    assert out.strip()  # a bare photo with no caption must still produce non-empty content
+    assert "analyze_image" in out
+
+
+def test_build_content_with_images_multiple_images_all_referenced():
+    import discord_bot
+    from pathlib import Path
+    out = discord_bot._build_content_with_images("compare these", [Path("/inbox/a.png"), Path("/inbox/b.png")])
+    assert "a.png" in out and "b.png" in out
+
+
+# -- schema_repair (constrained-decode argument repair) ----------------------
+
+def test_needs_repair_true_when_required_key_missing():
+    from osiris.providers import schema_repair
+    schema = {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]}
+    assert schema_repair.needs_repair({}, schema) is True
+    assert schema_repair.needs_repair({"repo": "osiris"}, schema) is False
+
+
+def test_needs_repair_true_when_args_not_a_dict():
+    from osiris.providers import schema_repair
+    schema = {"type": "object", "properties": {}, "required": []}
+    assert schema_repair.needs_repair(None, schema) is True
+    assert schema_repair.needs_repair("not a dict", schema) is True
+
+
+def test_needs_repair_false_for_no_required_fields():
+    """A tool like current_datetime has no required args at all — empty
+    args should never be flagged as needing repair."""
+    from osiris.providers import schema_repair
+    schema = {"type": "object", "properties": {}}  # no "required" key at all
+    assert schema_repair.needs_repair({}, schema) is False
+
+
+def test_repair_args_returns_none_on_network_failure(monkeypatch):
+    from osiris.providers import schema_repair
+    def boom(*a, **k):
+        raise schema_repair.requests.RequestException("connection refused")
+    monkeypatch.setattr(schema_repair.requests, "post", boom)
+    result = schema_repair.repair_args(
+        "http://localhost:11434/v1", "ollama", "llama3.2",
+        "git_status", {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+        "check status of osiris")
+    assert result is None
+
+
+def test_repair_args_returns_none_on_malformed_json_response(monkeypatch):
+    from osiris.providers import schema_repair
+    class FakeResp:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"choices": [{"message": {"content": "not valid json{{"}}]}
+    monkeypatch.setattr(schema_repair.requests, "post", lambda *a, **k: FakeResp())
+    result = schema_repair.repair_args(
+        "http://localhost:11434/v1", "ollama", "llama3.2",
+        "git_status", {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+        "check status of osiris")
+    assert result is None
+
+
+def test_repair_args_returns_parsed_dict_on_success(monkeypatch):
+    from osiris.providers import schema_repair
+    class FakeResp:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"choices": [{"message": {"content": '{"repo": "osiris"}'}}]}
+    captured = {}
+    def fake_post(url, headers, json, timeout):
+        captured["url"] = url
+        captured["payload"] = json
+        return FakeResp()
+    monkeypatch.setattr(schema_repair.requests, "post", fake_post)
+    result = schema_repair.repair_args(
+        "http://localhost:11434/v1", "ollama", "llama3.2",
+        "git_status", {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+        "check status of osiris")
+    assert result == {"repo": "osiris"}
+    assert captured["url"] == "http://localhost:11434/v1/chat/completions"
+    assert captured["payload"]["response_format"]["type"] == "json_schema"
+    assert captured["payload"]["response_format"]["json_schema"]["name"] == "git_status"

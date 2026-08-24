@@ -143,7 +143,8 @@ def build_registry(memory: Memory, planner: Planner) -> ToolRegistry:
         lambda text: f"stored memory #{memory.remember(text)}")
 
     reg.register(
-        "recall", "Search stored memories by query.",
+        "recall", "Search OSIRIS's internal memory (previously-remembered facts about "
+                 "the user, NOT files or the web) by query.",
         {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         lambda query: json.dumps(memory.recall(query, top_k=5)) or "no relevant memories")
 
@@ -159,6 +160,15 @@ def build_registry(memory: Memory, planner: Planner) -> ToolRegistry:
                   "get an explicit go-ahead before calling this.",
         {"type": "object", "properties": {"memory_id": {"type": "integer"}}, "required": ["memory_id"]},
         lambda memory_id: "forgotten" if memory.forget(memory_id) else "error: no such memory")
+
+    reg.register(
+        "export_memory",
+        "Back up all durable memory (facts, goals/milestones, tasks, tracked "
+        "applications) to a timestamped JSON file in workspace/backups/. Nothing "
+        "else backs up osiris.db, so run this whenever the user asks for a backup "
+        "or export of what OSIRIS knows, or periodically as good hygiene.",
+        {"type": "object", "properties": {}},
+        lambda: _export_backup(memory))
 
     # -- planning ----------------------------------------------------------------
     reg.register(
@@ -611,6 +621,20 @@ def _write_file(path: str, content: str) -> str:
     return f"wrote {len(content)} chars to {path}"
 
 
+def _export_backup(memory: Memory) -> str:
+    """Dump memories/goals/tasks/applications to a timestamped JSON file under
+    workspace/backups/ — the closest thing osiris.db has to a safety net."""
+    data = memory.export_all()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    rel = f"backups/osiris-backup-{stamp}.json"
+    p = _safe_path(rel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    return (f"backed up {len(data['memories'])} memories, {len(data['goals'])} goals, "
+           f"{len(data['tasks'])} tasks, {len(data['applications'])} applications "
+           f"to workspace/{rel}")
+
+
 def _git_sync_check(repo: str) -> dict:
     fetch = _git(repo, "fetch")
     branch = _git(repo, "status", "-sb")           # "## main...origin/main [ahead 2]"
@@ -962,8 +986,17 @@ def _git_init(path: str) -> str:
 
 
 def _git_checkout(repo: str, branch: str, create: bool = True) -> str:
+    """create=True is meant to create the branch "if it doesn't exist" (per
+    this tool's own description) — but `git checkout -b` on a branch that
+    already exists just errors ("fatal: a branch named 'x' already exists")
+    instead of switching to it. Verified live: calling this a second time on
+    the same feature branch (e.g. to add another commit before a PR) failed
+    outright. Fall back to a plain checkout when that's the actual reason."""
     if create:
-        return _git(repo, "checkout", "-b", branch)
+        out = _git(repo, "checkout", "-b", branch)
+        if "already exists" in out.lower():
+            return _git(repo, "checkout", branch)
+        return out
     return _git(repo, "checkout", branch)
 
 
