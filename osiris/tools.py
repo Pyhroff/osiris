@@ -5,8 +5,10 @@ converts them to whatever the underlying API wants.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
+import os
 import re
 import socket
 import subprocess
@@ -809,9 +811,38 @@ def _git_diff(repo: str) -> str:
     return out[:6000]
 
 
+def _github_auth_env(token: str) -> dict:
+    """Environment that authenticates git to github.com for one command.
+
+    The token goes in an http header set through GIT_CONFIG_COUNT/KEY/VALUE, so it is neither in argv (readable in
+    the process list) nor in .git/config. Pushing to ``https://<token>@github.com/...`` with ``-u`` saved that URL,
+    token included, as the branch's upstream in .git/config.
+    """
+    env = os.environ.copy()
+    n = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env["GIT_CONFIG_COUNT"] = str(n + 1)
+    env[f"GIT_CONFIG_KEY_{n}"] = "http.https://github.com/.extraheader"
+    env[f"GIT_CONFIG_VALUE_{n}"] = f"AUTHORIZATION: basic {basic}"
+    return env
+
+
+_TOKEN_URL = re.compile(r"https://[^@/\s]+@github\.com/")
+
+
+def _scrub_token_urls(p: Path) -> None:
+    """Remove tokens that earlier versions wrote into .git/config (remote URLs and branch upstreams)."""
+    r = subprocess.run(["git", "-C", str(p), "config", "--get-regexp", r"^(remote\..*\.url|branch\..*\.remote)$"],
+                       capture_output=True, text=True, timeout=15)
+    for line in r.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if _TOKEN_URL.search(value):
+            fixed = "origin" if key.endswith(".remote") else _TOKEN_URL.sub("https://github.com/", value)
+            subprocess.run(["git", "-C", str(p), "config", key, fixed], capture_output=True, timeout=15)
+
+
 def _git_push(repo: str) -> str:
-    """Push using an inline gh token so GCM doesn't hang on Windows."""
-    import re
+    """Push with the gh token supplied through the environment, so the Windows credential manager doesn't hang."""
     p = _allowed_path(repo)
     remote_url = subprocess.run(["git", "-C", str(p), "remote", "get-url", "origin"],
                                 capture_output=True, text=True, timeout=15).stdout.strip()
@@ -823,10 +854,9 @@ def _git_push(repo: str) -> str:
         token = subprocess.run(["gh", "auth", "token"],
                                capture_output=True, text=True, timeout=30).stdout.strip()
         if token:
-            clean = re.sub(r"https://[^@]*@", "https://", remote_url)
-            authed = clean.replace("https://", f"https://{token}@")
-            r = subprocess.run(["git", "-C", str(p), "push", "-u", authed, branch],
-                               capture_output=True, text=True, timeout=120)
+            _scrub_token_urls(p)
+            r = subprocess.run(["git", "-C", str(p), "push", "-u", "origin", branch],
+                               capture_output=True, text=True, timeout=120, env=_github_auth_env(token))
             return (r.stdout + r.stderr).replace(token, "***").strip() or (
                 "pushed" if r.returncode == 0 else f"git push exited {r.returncode}")
     return _git(repo, "push")
@@ -986,9 +1016,8 @@ def _gh_create_repo(repo: str, name: str = "", private: bool = True) -> str:
                     f"https://github.com/{login}/{name}.git"], capture_output=True, timeout=15)
     branch = subprocess.run(["git", "-C", str(p), "rev-parse", "--abbrev-ref", "HEAD"],
                             capture_output=True, text=True, timeout=15).stdout.strip() or "main"
-    push = subprocess.run(["git", "-C", str(p), "push", "-u",
-                           f"https://{token}@github.com/{login}/{name}.git", branch],
-                          capture_output=True, text=True, timeout=120)
+    push = subprocess.run(["git", "-C", str(p), "push", "-u", "origin", branch],
+                          capture_output=True, text=True, timeout=120, env=_github_auth_env(token))
     if push.returncode != 0:
         return f"error: push failed: {(push.stdout + push.stderr).replace(token, '***')[:300]}"
     return f"created and pushed: https://github.com/{login}/{name} ({'private' if private else 'public'})"
