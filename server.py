@@ -7,6 +7,7 @@ import threading
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 
 from osiris import config
@@ -30,6 +31,11 @@ planner = Planner(llm, memory)
 agent = Agent(llm, memory, build_registry(memory, planner))
 
 app = FastAPI(title="OSIRIS")
+# The API has no login and drives an agent with real tools, so it binds to loopback. That alone does not stop DNS
+# rebinding: a web page can point its own hostname at 127.0.0.1 and call the API as same-origin. Reject requests
+# whose Host is not one of the names the server is actually reached by.
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 
 class ChatRequest(BaseModel):
