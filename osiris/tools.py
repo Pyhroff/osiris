@@ -30,11 +30,12 @@ from .planner import Planner
 _RECON_TOOLS = {
     "nmap": {"safe_flags": {"-sV", "-sC", "-sT", "-sU", "-sS", "-A", "-Pn",
                             "-T0", "-T1", "-T2", "-T3", "-T4", "-T5",
-                            "--open", "-p", "--top-ports", "-6"}},
+                            "--open", "-p", "--top-ports", "-6"},
+             "value_flags": {"-p": r"[0-9][0-9,\-]*", "--top-ports": r"[0-9]+"}},
     "whois": {"safe_flags": set()},
     "dig": {"safe_flags": {"+short", "+trace", "-x", "A", "AAAA", "MX", "TXT", "NS", "CNAME"}},
     "nslookup": {"safe_flags": set()},
-    "ping": {"safe_flags": {"-n", "-c"}},
+    "ping": {"safe_flags": {"-n", "-c"}, "value_flags": {"-n": r"[0-9]+", "-c": r"[0-9]+"}},
     "curl": {"safe_flags": {"-I", "--head", "-v", "-s", "-L"}},
 }
 
@@ -50,6 +51,50 @@ _PROJECT_COMMANDS = {
     "mypy": ["mypy", "."],
 }
 _ARG_PATTERN = re.compile(r"[A-Za-z0-9_./:=,\-]+")
+# Extra arguments each project command accepts: (plain flags, flags that take a value). None = no extra arguments.
+# Anything else is refused: pytest alone has --junitxml=PATH (overwrites any file) and --basetemp=DIR (deletes it),
+# ruff has --output-file, mypy --install-types. Positional arguments must be paths or test ids inside the project.
+_PROJECT_ARGS: dict[str, tuple[frozenset[str], frozenset[str]] | None] = {
+    "pytest": (frozenset({"-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "-rA"}), frozenset({"-k", "-m", "--maxfail"})),
+    "ruff": (frozenset(), frozenset()),
+    "mypy": (frozenset(), frozenset()),
+    "npm-test": None,
+    "npm-build": None,
+    "npm-lint": None,
+}
+
+
+def _project_args_error(command: str, args: list, project: Path) -> str | None:
+    """Why ``args`` are refused for ``command``, or None if they are acceptable."""
+    spec = _PROJECT_ARGS.get(command)
+    if spec is None:
+        return f"'{command}' takes no extra arguments" if args else None
+    flags, value_flags = spec
+    want_value = None
+    root = project.resolve()
+    for a in args:
+        if not isinstance(a, str) or not _ARG_PATTERN.fullmatch(a):
+            return f"disallowed characters in {a!r}"
+        if want_value:
+            if a.startswith("-"):
+                return f"{want_value} needs a value"
+            want_value = None
+            continue
+        if a.startswith("-"):
+            name, eq, value = a.partition("=")
+            if name in flags and not eq:
+                continue
+            if name in value_flags:
+                if eq and (not value or value.startswith("-")):
+                    return f"{name} needs a value"
+                want_value = None if eq else name
+                continue
+            allowed = sorted(flags | value_flags)
+            return f"flag {a!r} is not allowed for {command} (allowed: {', '.join(allowed) or 'none'})"
+        target = (root / a.split("::", 1)[0]).resolve()
+        if not target.is_relative_to(root):
+            return f"{a!r} is outside the project"
+    return f"{want_value} needs a value" if want_value else None
 
 # index_folder: which files are worth indexing, and how they're chunked for
 # embedding. Deliberately text-only — binaries/media aren't useful to embed.
@@ -803,10 +848,26 @@ def _target_authorized(target: str) -> bool:
         return False
 
 
-def _flag_ok(spec: dict, flag: str) -> bool:
-    if flag.startswith("-") or flag.startswith("+"):
-        return flag in spec["safe_flags"]
-    return bool(re.fullmatch(r"[A-Za-z0-9,.\-]+", flag))  # bare values: ports, record types
+def _bad_recon_flags(spec: dict, flags: list) -> list:
+    """Flags outside the allowlist. A bare value is accepted only as a listed keyword (dig's record types) or right
+    after a flag that takes one (``-p 80``), in that flag's format. Before, any bare word passed, and nmap, curl, dig
+    and ping read it as an extra target, so the authorization check on ``target`` could be sidestepped."""
+    bad, value_for = [], None
+    value_flags = spec.get("value_flags", {})
+    for f in flags:
+        if not isinstance(f, str):
+            bad.append(f)
+        elif value_for:
+            if not re.fullmatch(value_flags[value_for], f):
+                bad.append(f)
+            value_for = None
+        elif f in value_flags:
+            value_for = f
+        elif f not in spec["safe_flags"]:
+            bad.append(f)
+    if value_for:
+        bad.append(f"{value_for} (missing value)")
+    return bad
 
 
 def _run_recon(tool: str, target: str, flags: list | None = None) -> str:
@@ -817,7 +878,7 @@ def _run_recon(tool: str, target: str, flags: list | None = None) -> str:
     if not _target_authorized(target):
         return (f"error: '{target}' is not localhost/private and not in OSIRIS_AUTHORIZED_TARGETS "
                 f"— add it to .env yourself (comma-separated) only if you have explicit authorization")
-    bad = [f for f in flags if not _flag_ok(spec, f)]
+    bad = _bad_recon_flags(spec, flags)
     if bad:
         return f"error: flag(s) not allowed for {tool}: {bad} — allowed: {sorted(spec['safe_flags'])}"
     try:
@@ -835,12 +896,12 @@ def _run_project_command(repo: str, command: str, extra_args: list | None = None
     base = _PROJECT_COMMANDS.get(command)
     if not base:
         return f"error: '{command}' not in allowlist ({', '.join(_PROJECT_COMMANDS)})"
-    bad = [a for a in extra_args if not _ARG_PATTERN.fullmatch(a)]
-    if bad:
-        return f"error: extra_args contains disallowed characters: {bad}"
     p = _allowed_path(repo)
     if not p.is_dir():
         return f"error: not a folder: {repo}"
+    problem = _project_args_error(command, extra_args, p)
+    if problem:
+        return f"error: {problem}"
     try:
         r = subprocess.run(base + extra_args, capture_output=True, text=True, timeout=300, cwd=str(p))
     except FileNotFoundError:
