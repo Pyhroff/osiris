@@ -12,6 +12,12 @@ A model-agnostic personal AI assistant runtime. It covers:
 
 It runs on free API tiers (Gemini, Groq, Cerebras, Mistral, OpenRouter, GitHub Models) or a local Ollama model. One of the nine personas is security-focused; the rest cover general assistant work.
 
+## Try one tool call
+
+After [setup](#setup), start `python main.py` and enter `Schedule a reminder to call mom tomorrow at 5pm.` The scheduler tool is `schedule_task`. With Ollama running locally, set `OSIRIS_PROVIDERS=ollama` and `OSIRIS_OLLAMA_MODEL=qwen3` in `.env` to try the local path.
+
+On one CPU-only machine, `qwen3` took 42.3 s on a `schedule_task` request with the full tool registry after OSIRIS moved to Ollama's native `/api/chat` endpoint with `think: false`. The earlier tool-call baseline was 100–155 s. On a separate plain-generation task the change took latency from about 100 s to 10 s. See the [benchmark notes](benchmarks/FINDINGS.md) for the setup and limitations.
+
 ```
 OSIRIS/
 ├── Core          planner · memory (SQLite+embeddings) · scheduler · model router
@@ -284,7 +290,8 @@ without credentials.
 
 OSIRIS is a single-user assistant that holds real credentials (Gmail, Drive, GitHub, Discord), so treat it like a shell with your accounts attached.
 
-- Confirmation before `gmail_send`, `git_push` or running project commands is requested in each agent's instructions; it is **not** enforced in code, so a model that ignores its prompt, or text it reads (email, web pages, files) that steers it, can still trigger those tools. What code does enforce: `run_recon` refuses targets that are not localhost, private ranges or listed in `OSIRIS_AUTHORIZED_TARGETS`, and allows only listed tools and flags; `run_project_command` runs only allowlisted commands.
+- Once a turn has read outside content (email, Drive, web, PDFs, files, calendar, GitHub issues), the agent loop holds consequential tools (`gmail_send`, `gmail_reply`, `git_push`, `github_create_*`, `run_project_command`, `run_recon`, `forget`) instead of running them, and the exact call runs only if your next message approves it ("yes", "go ahead"). This is enforced in code, not just asked for in the prompt. It does not cover local file edits (`fs_write`, `fs_edit`), and it does not treat stored memories as outside content, so text that reflection saved from an earlier turn is trusted.
+- Other code-enforced limits: `run_recon` refuses targets that are not localhost, private ranges or listed in `OSIRIS_AUTHORIZED_TARGETS`, and accepts only listed tools, flags and flag values; `run_project_command` runs only allowlisted commands with allowlisted flags and paths inside the project; pushes pass the GitHub token through the environment, never in a URL or `.git/config`; the web API answers only requests addressed to `127.0.0.1` or `localhost`.
 - Keyword routing picks an agent by surface words, not intent; ambiguous requests fall through to `personal`, which can use every tool.
 - Free-tier providers have rate limits and may log prompts; use Ollama when content must stay local.
 - `osiris.db` holds memories and history in plain SQLite; back it up with `/backup` and keep it out of synced folders.

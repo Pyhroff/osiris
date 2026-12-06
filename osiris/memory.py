@@ -52,6 +52,7 @@ class Memory:
         self.llm = llm
         # check_same_thread=False: the web server runs handlers in a threadpool
         self.db = sqlite3.connect(db_path or config.DB_PATH, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
         try:  # migrate pre-daemon databases
